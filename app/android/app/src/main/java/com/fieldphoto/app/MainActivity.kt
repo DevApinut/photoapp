@@ -1415,7 +1415,6 @@ private fun <T> EntityList(rows: List<T>, label: (T) -> String, open: (T) -> Uni
     var pendingExternal by remember { mutableStateOf<ExternalCapture?>(null) }
     var pendingOppoStamp by remember { mutableStateOf<Boolean?>(null) }
     var pendingOppoStartedAt by remember { mutableLongStateOf(0L) }
-    var externalModeDialog by remember { mutableStateOf(false) }
     var folderDialog by remember { mutableStateOf(false) }
     var folderToDelete by remember { mutableStateOf<LocationEntity?>(null) }
     var folderAwaitingDeleteApproval by remember { mutableStateOf<LocationEntity?>(null) }
@@ -1770,18 +1769,18 @@ private fun <T> EntityList(rows: List<T>, label: (T) -> String, open: (T) -> Uni
         }
     }
 
-    fun openSystemCamera(withStamp: Boolean) {
+    fun openSystemCamera() {
         runCatching {
-            pendingOppoStamp = withStamp
+            val intent = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+            if (intent.resolveActivity(context.packageManager) == null) kotlin.error("ไม่พบแอปกล้องในเครื่อง")
+            pendingOppoStamp = false
             pendingOppoStartedAt = System.currentTimeMillis()
             recoveryPreferences.edit()
                 .putString("oppo_recovery_location", place.id)
                 .putLong("oppo_recovery_started", pendingOppoStartedAt)
-                .putBoolean("oppo_recovery_stamp", withStamp)
+                .putBoolean("oppo_recovery_stamp", false)
                 .putBoolean("oppo_recovery_returning", false)
                 .apply()
-            val intent = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
-            if (intent.resolveActivity(context.packageManager) == null) kotlin.error("ไม่พบแอปกล้องในเครื่อง")
             externalCamera.launch(intent)
         }.onFailure {
             pendingOppoStamp = null
@@ -1796,7 +1795,7 @@ private fun <T> EntityList(rows: List<T>, label: (T) -> String, open: (T) -> Uni
             .onFailure { Toast.makeText(context, "ไม่พบแอป Gallery", Toast.LENGTH_SHORT).show() }
     }
     val externalCameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
-        if (grants[Manifest.permission.CAMERA] == true) externalModeDialog = true
+        if (grants[Manifest.permission.CAMERA] == true) openSystemCamera()
         else Toast.makeText(context, "ต้องอนุญาตกล้องก่อน", Toast.LENGTH_SHORT).show()
     }
     Column(Modifier.fillMaxSize()) {
@@ -2009,7 +2008,17 @@ private fun <T> EntityList(rows: List<T>, label: (T) -> String, open: (T) -> Uni
                 Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
                     FilledIconButton(onClick = {
                         val mediaPermission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES else Manifest.permission.READ_EXTERNAL_STORAGE
-                        externalCameraPermission.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.ACCESS_FINE_LOCATION, mediaPermission))
+                        val permissions = arrayOf(
+                            Manifest.permission.CAMERA,
+                            Manifest.permission.ACCESS_COARSE_LOCATION,
+                            Manifest.permission.ACCESS_FINE_LOCATION,
+                            mediaPermission
+                        )
+                        if (permissions.all { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }) {
+                            openSystemCamera()
+                        } else {
+                            externalCameraPermission.launch(permissions)
+                        }
                     }, modifier = Modifier.size(44.dp)) { Icon(Icons.Default.CameraAlt, null, Modifier.size(22.dp)) }
                     Text("กล้อง OPPO", style = MaterialTheme.typography.labelSmall)
                 }
@@ -2607,13 +2616,6 @@ private fun <T> EntityList(rows: List<T>, label: (T) -> String, open: (T) -> Uni
                     .remove("oppo_recovery_stamp").remove("oppo_recovery_returning").apply()
             }) { Text("ไม่ใช่ไฟล์ของงานนี้") }
         }
-    )
-    if (externalModeDialog) AlertDialog(
-        onDismissRequest = { externalModeDialog = false },
-        title = { Text("ถ่ายด้วยกล้อง OPPO") },
-        text = { Text("ถ่ายต่อเนื่องกี่รูปก็ได้ เมื่อเสร็จให้ใช้ปุ่ม Back หรือปัดย้อนกลับจากขอบจอ แล้วเลือกภาพทั้งหมดจาก Gallery") },
-        confirmButton = { Button(onClick = { externalModeDialog = false; openSystemCamera(true) }) { Text("Time stamp + GPS") } },
-        dismissButton = { OutlinedButton(onClick = { externalModeDialog = false; openSystemCamera(false) }) { Text("ต้นฉบับ") } }
     )
 }
 
@@ -3753,7 +3755,7 @@ private fun <T> EntityList(rows: List<T>, label: (T) -> String, open: (T) -> Uni
         }
         HorizontalDivider()
         Text("ตั้งค่าข้อความบนไฟล์ Timestamp", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-        Text("มีผลกับโหมด Time stamp + GPS และปุ่มสร้าง Time stamp ภายหลัง", style = MaterialTheme.typography.bodySmall)
+        Text("มีผลกับไฟล์ Timestamp ที่สร้างใหม่", style = MaterialTheme.typography.bodySmall)
         TimestampToggle("ชื่องานและโฟลเดอร์", "แสดงลูกค้า / งาน / โฟลเดอร์", showWork) { showWork = it; saveBoolean("show_work", it) }
         TimestampToggle("วันที่", "แสดงวันที่ถ่ายจริง", showDate) { showDate = it; saveBoolean("show_date", it) }
         TimestampToggle("เวลา", "แสดงเวลาถ่ายจริงและเขตเวลา", showTime) { showTime = it; saveBoolean("show_time", it) }
