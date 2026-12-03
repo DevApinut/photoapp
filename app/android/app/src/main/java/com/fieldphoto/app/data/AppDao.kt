@@ -32,7 +32,7 @@ interface AppDao {
     """)
     fun searchQuickJobs(query: String): Flow<List<JobEntity>>
     @Query("""
-        SELECT * FROM (
+        SELECT *, NULL AS noteContent FROM (
             SELECT p.id AS id, 'PHOTO' AS kind, p.contentUri AS contentUri, p.filename AS filename,
                    'image/jpeg' AS mimeType, j.name AS jobName, l.name AS locationName, p.capturedAt AS capturedAt
             FROM photos p JOIN locations l ON l.id=p.locationId JOIN jobs j ON j.id=l.jobId
@@ -45,17 +45,38 @@ interface AppDao {
     """)
     fun searchLocalFiles(query: String): Flow<List<LocalFileSearchResult>>
     @Query("""
-        SELECT * FROM (
+        SELECT *, NULL AS noteContent FROM (
             SELECT p.id AS id, 'PHOTO' AS kind, p.contentUri AS contentUri, p.filename AS filename,
                    'image/jpeg' AS mimeType, j.name AS jobName, l.name AS locationName, p.capturedAt AS capturedAt
             FROM photos p JOIN locations l ON l.id=p.locationId JOIN jobs j ON j.id=l.jobId
+            WHERE (:jobId IS NULL OR j.id = :jobId)
             UNION ALL
             SELECT d.id AS id, 'DOCUMENT' AS kind, d.contentUri AS contentUri, d.filename AS filename,
                    d.mimeType AS mimeType, j.name AS jobName, l.name AS locationName, d.createdAt AS capturedAt
             FROM documents d JOIN locations l ON l.id=d.locationId JOIN jobs j ON j.id=l.jobId
-        ) ORDER BY capturedAt DESC LIMIT 5000
+            WHERE (:jobId IS NULL OR j.id = :jobId)
+            UNION ALL
+            SELECT l.id, 'FOLDER', '', '', '', j.name, l.name, l.createdAt
+            FROM locations l JOIN jobs j ON j.id=l.jobId
+            WHERE l.jobId = :jobId AND l.name <> ''
+        ) ORDER BY capturedAt DESC LIMIT CASE WHEN :jobId IS NULL THEN 5000 ELSE -1 END
     """)
-    fun allLocalFiles(): Flow<List<LocalFileSearchResult>>
+    fun allLocalFiles(jobId: String?): Flow<List<LocalFileSearchResult>>
+
+    @Query("""
+        SELECT n.id, 'NOTE' AS kind, '' AS contentUri, n.title AS filename, '' AS mimeType,
+               j.name AS jobName, l.name AS locationName, n.updatedAt AS capturedAt, n.content AS noteContent
+        FROM notes n JOIN locations l ON l.id=n.locationId JOIN jobs j ON j.id=l.jobId
+        WHERE (:jobId IS NULL OR j.id = :jobId) AND :query <> '' AND (
+            instr(lower(n.title), lower(:query)) > 0 OR instr(lower(n.content), lower(:query)) > 0
+            OR (:compactFormula <> '' AND instr(
+                replace(replace(replace(replace(n.content, ' ', ''), '×', '*'), '−', '-'), '÷', '/'),
+                :compactFormula
+            ) > 0)
+        )
+        ORDER BY n.updatedAt DESC
+    """)
+    fun searchLocalNotes(query: String, compactFormula: String, jobId: String?): Flow<List<LocalFileSearchResult>>
     @Query("""
         SELECT j.id AS jobId, MAX(p.capturedAt) AS lastPhotoAt
         FROM jobs j LEFT JOIN locations l ON l.jobId=j.id LEFT JOIN photos p ON p.locationId=l.id
@@ -75,6 +96,7 @@ interface AppDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insertClient(value: ClientEntity): Long
     @Insert suspend fun insertJob(value: JobEntity)
     @Insert suspend fun insertLocation(value: LocationEntity)
+    @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insertLocations(values: List<LocationEntity>)
     @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insertPhoto(value: PhotoEntity): Long
     @Insert suspend fun insertDocument(value: DocumentEntity)
     @Insert suspend fun insertNote(value: NoteEntity)
@@ -87,6 +109,7 @@ interface AppDao {
     suspend fun jobNameExists(clientId: String, name: String, excludeId: String): Boolean
     @Query("UPDATE jobs SET name = :name WHERE id = :id") suspend fun renameJob(id: String, name: String)
     @Query("SELECT * FROM locations WHERE id = :id") suspend fun location(id: String): LocationEntity
+    @Query("SELECT * FROM locations WHERE id = :id") suspend fun locationOrNull(id: String): LocationEntity?
     @Query("SELECT * FROM locations WHERE jobId=:jobId AND name=:name LIMIT 1") suspend fun locationByName(jobId: String, name: String): LocationEntity?
     @Query("SELECT * FROM locations WHERE jobId = :jobId ORDER BY createdAt LIMIT 1")
     suspend fun firstLocation(jobId: String): LocationEntity?
@@ -103,6 +126,7 @@ interface AppDao {
     @Query("UPDATE notes SET locationId=:locationId, status='WAITING', lastError=NULL WHERE id=:id")
     suspend fun moveNote(id: String, locationId: String)
     @Query("SELECT * FROM documents WHERE locationId=:locationId") suspend fun documentsNow(locationId: String): List<DocumentEntity>
+    @Query("SELECT * FROM documents WHERE id=:id") suspend fun documentOrNull(id: String): DocumentEntity?
     @Query("SELECT * FROM notes WHERE locationId=:locationId") suspend fun notesNow(locationId: String): List<NoteEntity>
     @Query("UPDATE photos SET sha256 = :sha256 WHERE id = :id")
     suspend fun updatePhotoHash(id: String, sha256: String)
@@ -121,7 +145,10 @@ interface AppDao {
     @Query("UPDATE notes SET status=:status, lastError=:error WHERE id=:id") suspend fun setNoteStatus(id: String, status: UploadStatus, error: String? = null)
     @Query("DELETE FROM photos WHERE id = :id") suspend fun deletePhotoRow(id: String)
     @Query("DELETE FROM locations WHERE id = :id") suspend fun deleteLocation(id: String)
+    @Query("DELETE FROM locations WHERE jobId = :jobId AND (name = :path OR substr(name, 1, length(:path) + 1) = :path || '/')")
+    suspend fun deleteFolderTree(jobId: String, path: String)
     @Query("DELETE FROM jobs WHERE id = :id") suspend fun deleteJob(id: String)
+    @Query("DELETE FROM jobs WHERE id IN (:ids)") suspend fun deleteJobs(ids: List<String>)
     @Query("SELECT * FROM jobs WHERE id = :id LIMIT 1") suspend fun jobOrNull(id: String): JobEntity?
     @Query("SELECT * FROM locations WHERE jobId = :jobId AND (name = :path OR name LIKE :prefix) ORDER BY length(name) DESC")
     suspend fun folderTree(jobId: String, path: String, prefix: String): List<LocationEntity>

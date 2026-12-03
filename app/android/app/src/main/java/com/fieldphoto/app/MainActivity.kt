@@ -32,6 +32,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -76,6 +77,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -150,7 +152,7 @@ private sealed interface Page {
     data class Jobs(val client: ClientEntity) : Page
     data class Places(val job: JobEntity) : Page
     data class Photos(val place: LocationEntity, val title: String = place.name) : Page
-    data class Viewer(val photos: List<PhotoEntity>, val initialIndex: Int) : Page
+    data class Viewer(val photos: List<PhotoEntity>, val initialIndex: Int, val startRename: Boolean = false) : Page
     data class CloudJob(val jobId: String, val clientName: String, val jobName: String) : Page
     data class CloudPdf(val document: CloudDocument) : Page
     data class LocalPdf(val document: DocumentEntity) : Page
@@ -158,6 +160,7 @@ private sealed interface Page {
     data class Camera(val place: LocationEntity, val title: String = place.name) : Page
     data object Settings : Page
     data object FileSearch : Page
+    data class JobSearch(val jobId: String) : Page
 }
 
 private data class ExternalCapture(
@@ -178,6 +181,33 @@ private fun templatePathPreview(raw: String): List<String> = raw.lines().flatMap
     val parts = line.trim().trim('/').split('/').map { it.trim() }.filter { it.isNotBlank() }
     parts.indices.map { index -> parts.take(index + 1).joinToString("/") }
 }.distinct()
+
+@Composable
+private fun FolderPathsEditor(value: String, preview: List<String>, onValueChange: (String) -> Unit) {
+    OutlinedTextField(
+        value, onValueChange,
+        label = { Text("ชื่อโฟลเดอร์หรือพาธ หนึ่งรายการต่อบรรทัด") },
+        placeholder = { Text("จุดที่ 1/ก่อนทำ/ตู้ไฟ 1\nจุดที่ 1/ก่อนทำ/ตู้ไฟ 2\nจุดที่ 1/ก่อนทำ/ตู้ไฟ 3") },
+        modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp),
+        maxLines = 8
+    )
+    Text("ใช้ / คั่นแต่ละระดับ เช่น ก่อนทำ/ตู้ไฟ 1 ระบบสร้างโฟลเดอร์แม่ให้เอง", style = MaterialTheme.typography.bodySmall)
+    if (preview.isNotEmpty()) Surface(
+        modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Text("ตัวอย่างโครงสร้างที่จะสร้าง", fontWeight = FontWeight.Bold)
+            preview.sortedBy { it + "/" }.forEach { path ->
+                val depth = path.count { it == '/' }
+                Row(Modifier.padding(start = (depth * 18).dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Folder, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.width(6.dp)); Text(path.substringAfterLast('/'), style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+    }
+}
 
 private fun displayDateTime(value: String?): String = value?.let {
     runCatching { OffsetDateTime.parse(it).format(DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm:ss")) }.getOrDefault(it)
@@ -421,10 +451,21 @@ private fun PhotoWorkApp(repo: PhotoRepository, incomingPdf: Uri? = null, clearI
                 title = { Text(when (val p = page) {
                     Page.Clients -> "งานทั้งหมด"; is Page.Jobs -> p.client.name; is Page.Places -> p.job.name
                     is Page.Photos -> p.title; is Page.Camera -> "ถ่ายรูป — ${p.title}"; Page.Settings -> "ตั้งค่า"; Page.FileSearch -> "ค้นหาไฟล์"
+                    is Page.JobSearch -> "ค้นหาในงานนี้"
                     is Page.Viewer -> "รูปภาพ"; is Page.CloudJob -> "${p.jobName} — Server"; is Page.CloudPdf -> p.document.filename; is Page.LocalPdf -> p.document.filename; is Page.CloudViewer -> "รูปบน Server"
                 }) },
                 navigationIcon = { if (page !is Page.Clients) IconButton(onClick = { back() }) { Icon(Icons.Default.ArrowBack, "กลับ") } },
                 actions = {
+                    val jobId = when (val current = page) {
+                        is Page.Photos -> current.place.jobId
+                        is Page.Places -> current.job.id
+                        else -> null
+                    }
+                    if (jobId != null) {
+                        IconButton(onClick = { navigate(Page.JobSearch(jobId)) }) {
+                            Icon(Icons.Default.Search, "ค้นหาในงานนี้")
+                        }
+                    }
                     if (page !is Page.Camera) {
                         IconButton(onClick = { syncModeDialog = true }, enabled = !syncing) { Icon(Icons.Default.Sync, "Backup") }
                         IconButton(onClick = { navigate(Page.Settings) }) { Icon(Icons.Default.Settings, "ตั้งค่า") }
@@ -450,7 +491,7 @@ private fun PhotoWorkApp(repo: PhotoRepository, incomingPdf: Uri? = null, clearI
                         navigate(Page.Photos(folder, "${p.title} › ${folder.name.substringAfterLast('/')}") )
                     })
                 is Page.Camera -> CameraPage(repo, p.place) { back() }
-                is Page.Viewer -> PhotoViewer(repo, p.photos, p.initialIndex) { back() }
+                is Page.Viewer -> PhotoViewer(repo, p.photos, p.initialIndex, p.startRename) { back() }
                 is Page.CloudJob -> CloudPhotosPage(repo, serverUrl, p.jobId, p.clientName, p.jobName,
                     openPdf = { navigate(Page.CloudPdf(it)) },
                     openPhoto = { photos, index -> navigate(Page.CloudViewer(photos, index)) })
@@ -460,7 +501,15 @@ private fun PhotoWorkApp(repo: PhotoRepository, incomingPdf: Uri? = null, clearI
                 Page.Settings -> SettingsPage(serverUrl, showTimestamp,
                     saveUrl = { serverUrl = it; prefs.edit().putString("server_url", it).apply() },
                     saveTimestamp = { showTimestamp = it; prefs.edit().putBoolean("show_timestamp", it).apply() })
-                Page.FileSearch -> FileSearchPage(repo) { photo -> navigate(Page.Viewer(listOf(photo), 0)) }
+                Page.FileSearch, is Page.JobSearch -> FileSearchPage(
+                    repo,
+                    jobId = (p as? Page.JobSearch)?.jobId,
+                    openPhoto = { photo, rename -> navigate(Page.Viewer(listOf(photo), 0, startRename = rename)) },
+                    openPdf = { navigate(Page.LocalPdf(it)) },
+                    openFolder = { folder, jobName ->
+                        navigate(Page.Photos(folder, "$jobName › ${folder.name.replace("/", " › ")}"))
+                    }
+                )
             }
             if (syncing) {
                 val progress = syncProgress
@@ -671,26 +720,34 @@ private fun PhotoWorkApp(repo: PhotoRepository, incomingPdf: Uri? = null, clearI
     LaunchedEffect(rows) { selectedJobIds = selectedJobIds.intersect(rows.mapTo(mutableSetOf()) { it.id }) }
     var jobToDelete by remember { mutableStateOf<JobEntity?>(null) }
     var deleteBackupSummary by remember { mutableStateOf<BackupSummary?>(null) }
-    var jobAwaitingDeleteApproval by remember { mutableStateOf<JobEntity?>(null) }
-    val jobDeleteApproval = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
-        val job = jobAwaitingDeleteApproval
-        jobAwaitingDeleteApproval = null
-        if (result.resultCode == Activity.RESULT_OK && job != null) {
-            scope.launch {
-                repo.forgetJob(job.id)
-                Toast.makeText(context, "ลบงาน ${job.name} แล้ว", Toast.LENGTH_LONG).show()
+    suspend fun finishJobsDeletion(jobs: List<JobEntity>) {
+        runCatching { repo.finishJobsDeletion(jobs) }
+            .onSuccess {
+                selectedJobIds = selectedJobIds - jobs.map { it.id }.toSet()
+                val message = if (jobs.size == 1) "ลบงาน ${jobs.single().name} แล้ว" else "ลบ ${jobs.size} งานแล้ว"
+                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
             }
-        }
+            .onFailure { Toast.makeText(context, "ลบงานไม่สำเร็จ: ${it.message}", Toast.LENGTH_LONG).show() }
     }
     val jobsDeleteApproval = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         val jobs = jobsAwaitingDeleteApproval
         jobsAwaitingDeleteApproval = emptyList()
         if (result.resultCode == Activity.RESULT_OK && jobs.isNotEmpty()) {
-            scope.launch {
-                repo.forgetJobs(jobs.map { it.id })
-                selectedJobIds = emptySet()
-                Toast.makeText(context, "ลบ ${jobs.size} งานแล้ว", Toast.LENGTH_LONG).show()
-            }
+            scope.launch { finishJobsDeletion(jobs) }
+        }
+    }
+    fun requestJobsDeletion(jobs: List<JobEntity>) {
+        scope.launch {
+            runCatching { repo.jobsDeleteApproval(jobs) }
+                .onSuccess { sender ->
+                    if (sender == null) {
+                        finishJobsDeletion(jobs)
+                    } else {
+                        jobsAwaitingDeleteApproval = jobs
+                        jobsDeleteApproval.launch(IntentSenderRequest.Builder(sender).build())
+                    }
+                }
+                .onFailure { Toast.makeText(context, "ลบงานไม่สำเร็จ: ${it.message}", Toast.LENGTH_LONG).show() }
         }
     }
     Box(Modifier.fillMaxSize()) {
@@ -1072,30 +1129,7 @@ private fun PhotoWorkApp(repo: PhotoRepository, incomingPdf: Uri? = null, clearI
                 }
                 HorizontalDivider()
                 OutlinedTextField(templateName, { templateName = it }, label = { Text("ชื่อ Template") }, singleLine = true)
-                OutlinedTextField(
-                    templateFolders, { templateFolders = it },
-                    label = { Text("โครงสร้างโฟลเดอร์ — หนึ่ง path ต่อบรรทัด") },
-                    placeholder = { Text("จุดที่ 1/ก่อนทำ/ตู้ไฟ 1\nจุดที่ 1/ก่อนทำ/ตู้ไฟ 2\nจุดที่ 1/ก่อนทำ/ตู้ไฟ 3") },
-                    modifier = Modifier.heightIn(min = 120.dp)
-                )
-                Text("ใช้เครื่องหมาย / คั่นแต่ละระดับ ไม่ต้องพิมพ์โฟลเดอร์แม่ซ้ำ ระบบสร้างให้เอง", style = MaterialTheme.typography.bodySmall)
-                Text("ถ้ามีหลายโฟลเดอร์ในแม่เดียวกัน ให้เขียน path เต็มแยกคนละบรรทัด เช่น ก่อนทำ/ตู้ไฟ 1 และ ก่อนทำ/ตู้ไฟ 2", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                val preview = templatePathPreview(templateFolders)
-                if (preview.isNotEmpty()) Surface(
-                    modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow
-                ) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Text("ตัวอย่างโครงสร้างที่จะสร้าง", fontWeight = FontWeight.Bold)
-                        preview.forEach { path ->
-                            val depth = path.count { it == '/' }
-                            Row(Modifier.padding(start = (depth * 18).dp), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.Folder, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
-                                Spacer(Modifier.width(6.dp)); Text(path.substringAfterLast('/'), style = MaterialTheme.typography.bodySmall)
-                            }
-                        }
-                    }
-                }
+                FolderPathsEditor(templateFolders, templatePathPreview(templateFolders)) { templateFolders = it }
             }
         },
         confirmButton = {
@@ -1130,20 +1164,7 @@ private fun PhotoWorkApp(repo: PhotoRepository, incomingPdf: Uri? = null, clearI
             Button(onClick = {
                 val jobs = selectedJobs
                 showBatchDeleteConfirm = false
-                scope.launch {
-                    runCatching { repo.jobsDeleteApproval(jobs) }
-                        .onSuccess { sender ->
-                            if (sender == null) {
-                                repo.forgetJobs(jobs.map { it.id })
-                                selectedJobIds = emptySet()
-                                Toast.makeText(context, "ลบ ${jobs.size} งานแล้ว", Toast.LENGTH_LONG).show()
-                            } else {
-                                jobsAwaitingDeleteApproval = jobs
-                                jobsDeleteApproval.launch(IntentSenderRequest.Builder(sender).build())
-                            }
-                        }
-                        .onFailure { Toast.makeText(context, "ลบงานไม่สำเร็จ: ${it.message}", Toast.LENGTH_LONG).show() }
-                }
+                requestJobsDeletion(jobs)
             }, colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)) { Text("ยืนยันลบทั้งหมด") }
         },
         dismissButton = { TextButton(onClick = { showBatchDeleteConfirm = false }) { Text("ยกเลิก") } }
@@ -1177,19 +1198,7 @@ private fun PhotoWorkApp(repo: PhotoRepository, incomingPdf: Uri? = null, clearI
                 Button(
                     onClick = {
                         jobToDelete = null
-                        scope.launch {
-                            runCatching { repo.jobDeleteApproval(job) }
-                                .onSuccess { sender ->
-                                    if (sender == null) {
-                                        repo.forgetJob(job.id)
-                                        Toast.makeText(context, "ลบงาน ${job.name} แล้ว", Toast.LENGTH_LONG).show()
-                                    } else {
-                                        jobAwaitingDeleteApproval = job
-                                        jobDeleteApproval.launch(IntentSenderRequest.Builder(sender).build())
-                                    }
-                                }
-                                .onFailure { Toast.makeText(context, "ลบงานไม่สำเร็จ: ${it.message}", Toast.LENGTH_LONG).show() }
-                        }
+                        requestJobsDeletion(listOf(job))
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
                 ) { Text("ลบงานทั้งหมด") }
@@ -1306,8 +1315,10 @@ private fun <T> EntityList(rows: List<T>, label: (T) -> String, open: (T) -> Uni
     var noteDialog by remember { mutableStateOf(false) }
     var editingNote by remember { mutableStateOf<NoteEntity?>(null) }
     var noteInfo by remember { mutableStateOf<NoteEntity?>(null) }
+    var noteToDelete by remember { mutableStateOf<NoteEntity?>(null) }
     var noteTitle by remember { mutableStateOf("") }
     var noteContent by remember { mutableStateOf("") }
+    var formulaTab by remember { mutableStateOf(false) }
     var movePhotoIds by remember { mutableStateOf<List<String>>(emptyList()) }
     var moveFolderSource by remember { mutableStateOf<LocationEntity?>(null) }
     var moveTargets by remember { mutableStateOf<List<MoveTarget>>(emptyList()) }
@@ -1408,13 +1419,17 @@ private fun <T> EntityList(rows: List<T>, label: (T) -> String, open: (T) -> Uni
     var folderDialog by remember { mutableStateOf(false) }
     var folderToDelete by remember { mutableStateOf<LocationEntity?>(null) }
     var folderAwaitingDeleteApproval by remember { mutableStateOf<LocationEntity?>(null) }
+    suspend fun finishFolderDeletion(folder: LocationEntity) {
+        runCatching { repo.finishFolderDeletion(folder) }
+            .onSuccess { Toast.makeText(context, "ลบโฟลเดอร์แล้ว", Toast.LENGTH_LONG).show() }
+            .onFailure { Toast.makeText(context, "ลบโฟลเดอร์ไม่สำเร็จ: ${it.message}", Toast.LENGTH_LONG).show() }
+    }
     val folderDeleteApproval = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         val folder = folderAwaitingDeleteApproval
         folderAwaitingDeleteApproval = null
         if (result.resultCode == Activity.RESULT_OK && folder != null) {
             scope.launch {
-                repo.forgetFolder(folder)
-                Toast.makeText(context, "ลบโฟลเดอร์แล้ว", Toast.LENGTH_LONG).show()
+                finishFolderDeletion(folder)
             }
         }
     }
@@ -1911,7 +1926,7 @@ private fun <T> EntityList(rows: List<T>, label: (T) -> String, open: (T) -> Uni
                         Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
                             Text(note.title, fontWeight = FontWeight.Bold)
-                            Text(note.content, maxLines = 3)
+                            NoteText(note.content.withoutLastFormulaResult(), maxLines = 3)
                             Text(note.status.name, style = MaterialTheme.typography.labelSmall)
                         }
                         IconButton(onClick = { noteInfo = note }) { Icon(Icons.Default.Info, "ข้อมูลโน้ต") }
@@ -1921,8 +1936,9 @@ private fun <T> EntityList(rows: List<T>, label: (T) -> String, open: (T) -> Uni
                             noteContent = note.content
                             noteDialog = true
                         }) { Icon(Icons.Default.Edit, "แก้ไขโน้ต") }
-                        IconButton(onClick = { scope.launch { repo.dao.deleteNote(note.id) } }) { Icon(Icons.Default.Delete, "ลบโน้ต") }
+                        IconButton(onClick = { noteToDelete = note }) { Icon(Icons.Default.Delete, "ลบโน้ต") }
                     }
+                    NoteFormulaSummary(note.content, Modifier.padding(start = 14.dp, end = 14.dp, bottom = 10.dp))
                 }
             }
             gridItemsIndexed(cloudOnlyPhotos, key = { _, photo -> "cloud-${photo.hash}" }) { index, photo ->
@@ -2171,31 +2187,109 @@ private fun <T> EntityList(rows: List<T>, label: (T) -> String, open: (T) -> Uni
             dismissButton = { TextButton(onClick = { showMoveDialog = false }) { Text("ยกเลิก") } }
         )
     }
-    if (noteDialog) AlertDialog(
-        onDismissRequest = { noteDialog = false; editingNote = null },
-        title = { Text(if (editingNote == null) "เพิ่มโน้ต" else "แก้ไขโน้ต") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(noteTitle, { noteTitle = it }, label = { Text("หัวข้อ") }, singleLine = true)
-                OutlinedTextField(noteContent, { noteContent = it }, label = { Text("รายละเอียด") }, modifier = Modifier.heightIn(min = 150.dp))
+    if (noteDialog) {
+        var saving by remember { mutableStateOf(false) }
+        var fraction by remember { mutableStateOf<NoteFraction?>(null) }
+        val title = noteTitle.trim()
+        val draft = (fraction?.appendTo(noteContent) ?: noteContent).trim()
+        val content = if (formulaTab) saveLatestFormulaResult(draft) else draft
+        val hasText = title.isNotEmpty() || content.isNotEmpty()
+
+        fun closeNote() {
+            noteDialog = false
+            editingNote = null
+        }
+
+        fun saveNote() {
+            if (saving) return
+            val note = editingNote
+            if (!hasText || (note != null && note.title == title.ifBlank { "โน้ต" } && note.content == content)) {
+                closeNote()
+                return
             }
-        },
-        confirmButton = {
-            Button(onClick = {
-                val title = noteTitle; val content = noteContent
-                val noteToUpdate = editingNote
-                noteDialog = false; noteTitle = ""; noteContent = ""
-                editingNote = null
-                scope.launch {
-                    if (noteToUpdate == null) repo.addNote(place.id, title, content)
-                    else repo.updateNote(noteToUpdate.id, title, content)
+            saving = true
+            scope.launch {
+                try {
+                    if (note == null) repo.addNote(place.id, title, content)
+                    else repo.updateNote(note.id, title, content)
+                    closeNote()
+                } catch (error: kotlinx.coroutines.CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    Toast.makeText(context, "บันทึกโน้ตไม่สำเร็จ", Toast.LENGTH_LONG).show()
+                } finally {
+                    saving = false
                 }
-            }, enabled = noteContent.isNotBlank()) {
-                Text(if (editingNote == null) "บันทึกโน้ต" else "บันทึกการแก้ไข")
             }
-        },
-        dismissButton = { TextButton(onClick = { noteDialog = false; editingNote = null }) { Text("ยกเลิก") } }
-    )
+        }
+
+        AlertDialog(
+            onDismissRequest = { saveNote() },
+            title = { Text(if (editingNote == null) "เพิ่มโน้ต" else "แก้ไขโน้ต") },
+            text = {
+                val focusManager = LocalFocusManager.current
+                Column(
+                    Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        noteTitle, { noteTitle = it }, enabled = !saving,
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("หัวข้อ (ไม่บังคับ)") }, singleLine = true
+                    )
+                    TabRow(selectedTabIndex = if (formulaTab) 1 else 0) {
+                        Tab(selected = !formulaTab, enabled = !saving, onClick = {
+                            noteContent = saveLatestFormulaResult((fraction?.appendTo(noteContent) ?: noteContent).trimEnd())
+                            fraction = null
+                            formulaTab = false
+                        }, text = { Text("ข้อความ") })
+                        Tab(selected = formulaTab, enabled = !saving, onClick = {
+                            focusManager.clearFocus()
+                            formulaTab = true
+                        }, text = { Text("สูตร") })
+                    }
+                    if (formulaTab) {
+                        NoteFormulaPad(noteContent, fraction, !saving, { noteContent = it }, { fraction = it })
+                    } else {
+                        OutlinedTextField(
+                            noteContent, { noteContent = it }, enabled = !saving,
+                            label = { Text("รายละเอียด") },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 150.dp),
+                            maxLines = 8,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { saveNote() }, enabled = hasText && !saving) {
+                    Text(if (editingNote == null) "บันทึกโน้ต" else "บันทึกการแก้ไข")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { closeNote() }, enabled = !saving) { Text("ยกเลิก") }
+            }
+        )
+    }
+    noteToDelete?.let { note ->
+        AlertDialog(
+            onDismissRequest = { noteToDelete = null },
+            title = { Text("ลบโน้ต “${note.title}”?") },
+            text = { Text("เมื่อลบแล้วจะกู้คืนจากแอปไม่ได้") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        noteToDelete = null
+                        scope.launch {
+                            runCatching { repo.dao.deleteNote(note.id) }
+                                .onFailure { Toast.makeText(context, "ลบโน้ตไม่สำเร็จ", Toast.LENGTH_LONG).show() }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) { Text("ลบโน้ต") }
+            },
+            dismissButton = { TextButton(onClick = { noteToDelete = null }) { Text("ยกเลิก") } }
+        )
+    }
     noteInfo?.let { note ->
         AlertDialog(
             onDismissRequest = { noteInfo = null },
@@ -2303,9 +2397,45 @@ private fun <T> EntityList(rows: List<T>, label: (T) -> String, open: (T) -> Uni
             }) { Text("เอาออกจาก DN แต่เก็บใน Gallery") }
         }
     )
-    if (folderDialog) NameDialog("ชื่อโฟลเดอร์", onDismiss = { folderDialog = false }) { name ->
-        scope.launch { runCatching { repo.addFolder(place, name) } }
-        folderDialog = false
+    if (folderDialog) {
+        var folderNames by remember { mutableStateOf("") }
+        var creating by remember { mutableStateOf(false) }
+        val paths = remember(folderNames) { templatePathPreview(folderNames) }
+        AlertDialog(
+            onDismissRequest = { if (!creating) folderDialog = false },
+            title = { Text("สร้างโฟลเดอร์") },
+            text = {
+                Column(
+                    Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FolderPathsEditor(folderNames, paths) { if (!creating) folderNames = it }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = paths.isNotEmpty() && !creating,
+                    onClick = {
+                        creating = true
+                        scope.launch {
+                            try {
+                                repo.addFolders(place, paths)
+                                folderDialog = false
+                            } catch (error: kotlinx.coroutines.CancellationException) {
+                                throw error
+                            } catch (error: Exception) {
+                                Toast.makeText(context, "สร้างโฟลเดอร์ไม่สำเร็จ", Toast.LENGTH_LONG).show()
+                            } finally {
+                                creating = false
+                            }
+                        }
+                    }
+                ) { Text("สร้างทั้งหมด") }
+            },
+            dismissButton = {
+                TextButton(enabled = !creating, onClick = { folderDialog = false }) { Text("ยกเลิก") }
+            }
+        )
     }
     folderToDelete?.let { folder ->
         AlertDialog(
@@ -2320,8 +2450,7 @@ private fun <T> EntityList(rows: List<T>, label: (T) -> String, open: (T) -> Uni
                             runCatching { repo.folderDeleteApproval(folder) }
                                 .onSuccess { sender ->
                                     if (sender == null) {
-                                        repo.forgetFolder(folder)
-                                        Toast.makeText(context, "ลบโฟลเดอร์แล้ว", Toast.LENGTH_LONG).show()
+                                        finishFolderDeletion(folder)
                                     } else {
                                         folderAwaitingDeleteApproval = folder
                                         folderDeleteApproval.launch(IntentSenderRequest.Builder(sender).build())
@@ -2488,45 +2617,83 @@ private fun <T> EntityList(rows: List<T>, label: (T) -> String, open: (T) -> Uni
     )
 }
 
-@Composable private fun FileSearchPage(repo: PhotoRepository, openPhoto: (PhotoEntity) -> Unit) {
+@Composable private fun FileSearchPage(
+    repo: PhotoRepository,
+    jobId: String?,
+    openPhoto: (PhotoEntity, Boolean) -> Unit,
+    openPdf: (DocumentEntity) -> Unit,
+    openFolder: (LocationEntity, String) -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val preferences = remember { context.getSharedPreferences("file_search", Context.MODE_PRIVATE) }
-    var query by remember { mutableStateOf(preferences.getString("query", "").orEmpty()) }
-    var typeFilter by remember { mutableStateOf("ALL") }
-    val allResults by repo.dao.allLocalFiles().collectAsStateWithLifecycle(emptyList())
-    val results = remember(allResults, query) { if (query.isBlank()) emptyList() else allResults.filter { fuzzyFilenameMatch(it.filename, query) } }
+    val queryKey = if (jobId == null) "query" else "query_$jobId"
+    val filterKey = "filter_$jobId"
+    var query by remember(queryKey) { mutableStateOf(preferences.getString(queryKey, "").orEmpty()) }
+    var typeFilter by remember(jobId) {
+        mutableStateOf(if (jobId == null) "ALL" else preferences.getString(filterKey, "ALL") ?: "ALL")
+    }
+    var readingNote by remember(jobId) { mutableStateOf<LocalFileSearchResult?>(null) }
+    val filesFlow = remember(repo, jobId) { repo.dao.allLocalFiles(jobId) }
+    val allResults by filesFlow.collectAsStateWithLifecycle(emptyList())
+    val noteQuery = query.trim()
+    val notesFlow = remember(repo, noteQuery, jobId) {
+        val compactFormula = if (noteQuery.any { it in "+−-×*/÷=()" }) {
+            noteQuery.replace(" ", "").replace('×', '*').replace('−', '-').replace('÷', '/')
+        } else ""
+        repo.dao.searchLocalNotes(noteQuery, compactFormula, jobId)
+    }
+    val matchedNotes by notesFlow.collectAsStateWithLifecycle(emptyList())
+    val results = remember(allResults, matchedNotes, query) {
+        if (query.isBlank()) emptyList()
+        else (allResults.filter { item ->
+            val name = if (item.kind == "FOLDER") item.locationName.replace('/', ' ') else item.filename
+            fuzzyFilenameMatch(name, query.replace('/', ' '))
+        } + matchedNotes).sortedByDescending { it.capturedAt }
+    }
     val visibleResults = results.filter { item ->
         when (typeFilter) {
             "PHOTO" -> item.kind == "PHOTO"
             "PDF" -> item.mimeType == "application/pdf"
             "VIDEO" -> item.mimeType.startsWith("video/")
+            "NOTE" -> item.kind == "NOTE"
+            "FOLDER" -> item.kind == "FOLDER"
             else -> true
         }
     }
     Column(Modifier.fillMaxSize()) {
         OutlinedTextField(
             value = query,
-            onValueChange = { query = it; preferences.edit().putString("query", it).apply() },
+            onValueChange = { query = it; preferences.edit().putString(queryKey, it).apply() },
             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
             leadingIcon = { Icon(Icons.Default.Search, null) },
-            trailingIcon = { if (query.isNotEmpty()) IconButton(onClick = { query = ""; preferences.edit().remove("query").apply() }) { Icon(Icons.Default.Close, "ล้าง") } },
-            placeholder = { Text("พิมพ์ชื่อไฟล์ เช่น IMG, ใบงาน หรือ .pdf") },
+            trailingIcon = { if (query.isNotEmpty()) IconButton(onClick = { query = ""; preferences.edit().remove(queryKey).apply() }) { Icon(Icons.Default.Close, "ล้าง") } },
+            placeholder = { Text(if (jobId == null) "ค้นหาไฟล์ ชื่อโน้ต หรือสูตร" else "ค้นหาชื่อโฟลเดอร์ ไฟล์ หรือโน้ต") },
             singleLine = true,
         )
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(7.dp)
         ) {
-            listOf("ALL" to "ทั้งหมด", "PHOTO" to "รูป", "PDF" to "PDF", "VIDEO" to "วิดีโอ").forEach { (value, label) ->
-                FilterChip(selected = typeFilter == value, onClick = { typeFilter = value }, label = { Text(label) })
-            }
+            val filters = listOf("ALL" to "ทั้งหมด") +
+                if (jobId == null) emptyList() else listOf("FOLDER" to "โฟลเดอร์")
+            (filters + listOf("PHOTO" to "รูป", "PDF" to "PDF", "VIDEO" to "วิดีโอ", "NOTE" to "โน้ต"))
+                .forEach { (value, label) ->
+                    FilterChip(selected = typeFilter == value, onClick = {
+                        typeFilter = value
+                        if (jobId != null) preferences.edit().putString(filterKey, value).apply()
+                    }, label = { Text(label) })
+                }
         }
         when {
             query.isBlank() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("ค้นหาจากชื่อไฟล์ทั่วทุกงาน", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    if (jobId == null) "ค้นหาชื่อไฟล์ ชื่อโน้ต หรือข้อความในโน้ตทั่วทุกงาน"
+                    else "ค้นหาทุกโฟลเดอร์ย่อยในงานนี้",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
-            visibleResults.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("ไม่พบไฟล์ที่ค้นหา") }
+            visibleResults.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("ไม่พบผลการค้นหา") }
             else -> LazyColumn(
                 Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(12.dp),
@@ -2535,8 +2702,23 @@ private fun <T> EntityList(rows: List<T>, label: (T) -> String, open: (T) -> Uni
                 items(visibleResults, key = { "${it.kind}-${it.id}" }) { item ->
                     ElevatedCard(
                         Modifier.fillMaxWidth().clickable {
-                            if (item.kind == "PHOTO") scope.launch { runCatching { repo.dao.photo(item.id) }.onSuccess(openPhoto) }
-                            else {
+                            if (item.kind == "PHOTO") {
+                                scope.launch { runCatching { repo.dao.photo(item.id) }.onSuccess { openPhoto(it, false) } }
+                            } else if (item.kind == "FOLDER") {
+                                scope.launch {
+                                    val folder = repo.dao.locationOrNull(item.id)
+                                    if (folder != null) openFolder(folder, item.jobName)
+                                    else Toast.makeText(context, "ไม่พบโฟลเดอร์", Toast.LENGTH_SHORT).show()
+                                }
+                            } else if (item.kind == "NOTE") {
+                                readingNote = item
+                            } else if (item.mimeType == "application/pdf") {
+                                scope.launch {
+                                    val pdf = repo.dao.documentOrNull(item.id)
+                                    if (pdf != null) openPdf(pdf)
+                                    else Toast.makeText(context, "ไม่พบไฟล์ PDF", Toast.LENGTH_SHORT).show()
+                                }
+                            } else {
                                 val intent = Intent(Intent.ACTION_VIEW).apply {
                                     setDataAndType(Uri.parse(item.contentUri), item.mimeType)
                                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -2556,29 +2738,63 @@ private fun <T> EntityList(rows: List<T>, label: (T) -> String, open: (T) -> Uni
                             } else {
                                 Box(Modifier.size(68.dp), contentAlignment = Alignment.Center) {
                                     Icon(
-                                        if (item.mimeType.startsWith("video/")) Icons.Default.PlayCircle else Icons.Default.PictureAsPdf,
+                                        when {
+                                            item.kind == "FOLDER" -> Icons.Default.Folder
+                                            item.kind == "NOTE" -> Icons.Default.StickyNote2
+                                            item.mimeType.startsWith("video/") -> Icons.Default.PlayCircle
+                                            else -> Icons.Default.PictureAsPdf
+                                        },
                                         null, Modifier.size(38.dp),
-                                        tint = if (item.mimeType.startsWith("video/")) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                                        tint = if (item.mimeType == "application/pdf") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                                     )
                                 }
                             }
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Text(item.filename, fontWeight = FontWeight.Bold, maxLines = 2)
-                                Text("งาน: ${item.jobName}", style = MaterialTheme.typography.bodySmall)
+                                val name = if (item.kind == "FOLDER") item.locationName.substringAfterLast('/') else item.filename
+                                Text(name, fontWeight = FontWeight.Bold, maxLines = 2)
+                                item.noteContent?.takeIf { it.isNotBlank() }?.let { NoteText(it, maxLines = 2) }
+                                if (jobId == null) Text("งาน: ${item.jobName}", style = MaterialTheme.typography.bodySmall)
                                 Text("โฟลเดอร์: ${item.locationName.ifBlank { "โฟลเดอร์หลัก" }}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 Text(displayDateTime(item.capturedAt), style = MaterialTheme.typography.labelSmall)
                             }
-                            Icon(Icons.Default.ChevronRight, "เปิดไฟล์")
+                            if (item.kind == "PHOTO") {
+                                IconButton(onClick = {
+                                    scope.launch {
+                                        runCatching { repo.dao.photo(item.id) }.onSuccess { openPhoto(it, true) }
+                                    }
+                                }) { Icon(Icons.Default.Edit, "เปลี่ยนชื่อรูป") }
+                            } else {
+                                Icon(Icons.Default.ChevronRight, "เปิดไฟล์")
+                            }
                         }
                     }
                 }
             }
         }
     }
+    readingNote?.let { note ->
+        AlertDialog(
+            onDismissRequest = { readingNote = null },
+            title = { Text(note.filename) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(note.jobName, style = MaterialTheme.typography.bodySmall)
+                    SelectionContainer { NoteText(note.noteContent.orEmpty()) }
+                }
+            },
+            confirmButton = { TextButton(onClick = { readingNote = null }) { Text("ปิด") } },
+        )
+    }
 }
 
-@Composable private fun PhotoViewer(repo: PhotoRepository, photos: List<PhotoEntity>, initialIndex: Int, onBack: () -> Unit) {
+@Composable private fun PhotoViewer(
+    repo: PhotoRepository,
+    photos: List<PhotoEntity>,
+    initialIndex: Int,
+    startRename: Boolean,
+    onBack: () -> Unit
+) {
     if (photos.isEmpty()) { LaunchedEffect(Unit) { onBack() }; return }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -2591,7 +2807,7 @@ private fun <T> EntityList(rows: List<T>, label: (T) -> String, open: (T) -> Uni
     var edgePreview by remember { mutableFloatStateOf(0f) }
     var showInfo by remember { mutableStateOf(false) }
     var showActions by remember { mutableStateOf(false) }
-    var showRename by remember { mutableStateOf(false) }
+    var showRename by remember { mutableStateOf(startRename) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showMove by remember { mutableStateOf(false) }
     var moveTargets by remember { mutableStateOf<List<MoveTarget>>(emptyList()) }
@@ -3114,8 +3330,10 @@ private fun <T> EntityList(rows: List<T>, label: (T) -> String, open: (T) -> Uni
                     Surface(Modifier.fillMaxWidth().clickable { selectedNote = note }, shape = RoundedCornerShape(14.dp), color = Color.LightGray.copy(alpha = 0.48f)) {
                         Row(Modifier.padding(14.dp).graphicsLayer(alpha = 0.76f), verticalAlignment = Alignment.Top) {
                             Icon(Icons.Default.Cloud, null); Spacer(Modifier.width(10.dp)); Column {
-                                Text(note.title, fontWeight = FontWeight.Bold); Text(note.content, maxLines = 5)
+                                Text(note.title, fontWeight = FontWeight.Bold)
+                                NoteText(note.content.withoutLastFormulaResult(), maxLines = 5)
                                 Text(displayDateTime(note.updatedAt), style = MaterialTheme.typography.labelSmall)
+                                NoteFormulaSummary(note.content)
                             }
                         }
                     }
@@ -3184,7 +3402,9 @@ private fun <T> EntityList(rows: List<T>, label: (T) -> String, open: (T) -> Uni
             onDismissRequest = { selectedNote = null }, icon = { Icon(Icons.Default.Cloud, null) },
             title = { Text(note.title) },
             text = { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(note.content); HorizontalDivider(); Text("แก้ไขล่าสุด ${displayDateTime(note.updatedAt)}", style = MaterialTheme.typography.bodySmall)
+                NoteText(note.content)
+                HorizontalDivider()
+                Text("แก้ไขล่าสุด ${displayDateTime(note.updatedAt)}", style = MaterialTheme.typography.bodySmall)
             } },
             confirmButton = { TextButton(onClick = { selectedNote = null }) { Text("ปิด") } }
         )

@@ -205,9 +205,12 @@ class PhotoRepository(private val context: Context, val dao: AppDao) {
         }
     }
 
-    suspend fun addFolder(parent: LocationEntity, name: String): LocationEntity {
-        val fullPath = listOf(parent.name, name.trim()).filter { it.isNotBlank() }.joinToString("/")
-        return LocationEntity(UUID.randomUUID().toString(), parent.jobId, fullPath, now()).also { dao.insertLocation(it) }
+    suspend fun addFolders(parent: LocationEntity, paths: List<String>) {
+        val prefix = if (parent.name.isBlank()) "" else "${parent.name}/"
+        val createdAt = now()
+        dao.insertLocations(paths.map { path ->
+            LocationEntity(UUID.randomUUID().toString(), parent.jobId, prefix + path, createdAt)
+        })
     }
 
     suspend fun rootForJob(jobId: String): LocationEntity = dao.rootLocation(jobId)
@@ -250,29 +253,28 @@ class PhotoRepository(private val context: Context, val dao: AppDao) {
         )
     }
 
-    suspend fun jobDeleteApproval(job: JobEntity): IntentSender? = withContext(Dispatchers.IO) {
-        val folders = dao.locationsNow(job.id)
-        val uris = folders.flatMap { dao.photosNow(it.id).map { photo -> Uri.parse(photo.contentUri) } +
-            dao.documentsNow(it.id).map { document -> Uri.parse(document.contentUri) } }.filter { media.hasContent(it) }
-        createBatchDeleteApproval(uris)
-    }
-
     suspend fun jobsDeleteApproval(jobs: List<JobEntity>): IntentSender? = withContext(Dispatchers.IO) {
-        val uris = jobs.flatMap { job -> dao.locationsNow(job.id).flatMap { folder ->
-            dao.photosNow(folder.id).map { Uri.parse(it.contentUri) } + dao.documentsNow(folder.id).map { Uri.parse(it.contentUri) }
-        } }.filter { media.hasContent(it) }
-        createBatchDeleteApproval(uris)
+        mediaDeleteApproval(jobs.flatMap { dao.locationsNow(it.id) })
     }
 
-    suspend fun forgetJobs(ids: List<String>) = withContext(Dispatchers.IO) {
-        ids.forEach { dao.deleteJob(it) }
+    suspend fun finishJobsDeletion(jobs: List<JobEntity>) = withContext(Dispatchers.IO) {
+        deleteLocalPdfs(jobs.flatMap { dao.locationsNow(it.id) })
+        dao.deleteJobs(jobs.map { it.id })
     }
 
     suspend fun folderDeleteApproval(folder: LocationEntity): IntentSender? = withContext(Dispatchers.IO) {
-        val uris = dao.folderTree(folder.jobId, folder.name, "${folder.name}/%").flatMap { item ->
-            dao.photosNow(item.id).map { Uri.parse(it.contentUri) } + dao.documentsNow(item.id).map { Uri.parse(it.contentUri) }
+        mediaDeleteApproval(locationsInFolder(folder))
+    }
+
+    private suspend fun mediaDeleteApproval(locations: List<LocationEntity>): IntentSender? {
+        val uris = locations.flatMap { location ->
+            val photos = dao.photosNow(location.id).map { Uri.parse(it.contentUri) }
+            val videos = dao.documentsNow(location.id)
+                .filter { it.mimeType.startsWith("video/") }
+                .map { Uri.parse(it.contentUri) }
+            photos + videos
         }.filter { media.hasContent(it) }
-        createBatchDeleteApproval(uris)
+        return createBatchDeleteApproval(uris)
     }
 
     suspend fun photosDeleteApproval(photos: List<PhotoEntity>): IntentSender? = withContext(Dispatchers.IO) {
@@ -295,10 +297,28 @@ class PhotoRepository(private val context: Context, val dao: AppDao) {
         return MediaStore.createDeleteRequest(context.contentResolver, deletableUris).intentSender
     }
 
-    suspend fun forgetJob(jobId: String) = withContext(Dispatchers.IO) { dao.deleteJob(jobId) }
+    private suspend fun locationsInFolder(folder: LocationEntity): List<LocationEntity> {
+        require(folder.name.isNotBlank())
+        val prefix = "${folder.name}/"
+        return dao.locationsNow(folder.jobId).filter { it.name == folder.name || it.name.startsWith(prefix) }
+    }
 
-    suspend fun forgetFolder(folder: LocationEntity) = withContext(Dispatchers.IO) {
-        dao.folderTree(folder.jobId, folder.name, "${folder.name}/%").forEach { dao.deleteLocation(it.id) }
+    suspend fun finishFolderDeletion(folder: LocationEntity) = withContext(Dispatchers.IO) {
+        deleteLocalPdfs(locationsInFolder(folder))
+        dao.deleteFolderTree(folder.jobId, folder.name)
+    }
+
+    private suspend fun deleteLocalPdfs(locations: List<LocationEntity>) {
+        // MediaStore approval only accepts supported media item URIs. DN owns its PDF copies in Downloads.
+        val pdfUris = locations.flatMap { location ->
+            dao.documentsNow(location.id)
+                .filter { it.mimeType == "application/pdf" }
+                .map { Uri.parse(it.contentUri) }
+        }.distinct()
+        for (uri in pdfUris) {
+            val deleted = context.contentResolver.delete(uri, null, null)
+            check(deleted > 0 || !media.hasContent(uri)) { "ลบไฟล์ PDF ออกจากเครื่องไม่ได้" }
+        }
     }
 
     suspend fun importPhoto(

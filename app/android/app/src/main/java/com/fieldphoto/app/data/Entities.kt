@@ -92,4 +92,5 @@ data class JobActivity(val jobId: String, val lastPhotoAt: String?)
 data class LocalFileSearchResult(
     val id: String, val kind: String, val contentUri: String, val filename: String, val mimeType: String,
     val jobName: String, val locationName: String, val capturedAt: String,
+    val noteContent: String?,
 )
